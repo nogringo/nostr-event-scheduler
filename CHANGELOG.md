@@ -1,3 +1,10 @@
+## 0.8.0
+
+- **Breaking**: require `sync_engine_shim_for_ndk: ^0.10.0` and
+  `broadcast_queue_shim_for_ndk: ^0.9.0`, which need `url_set_for_ndk` 0.3.0.
+  The host building the `SyncEngine` and the `OfflineBroadcast` must move to
+  them too.
+
 ## 0.7.2
 
 - `dispose` waits for a feedback update already past its timer, and a feedback
