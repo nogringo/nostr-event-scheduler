@@ -1,3 +1,15 @@
+## 0.8.1
+
+- Fix a DVM reached only through `dvmReadRelays` getting the request but never
+  its cancellation, so the cancelled event was still published. The relays are
+  now remembered per request, and the `kind:5` of `cancel`, `cancelPackage`,
+  `deleteJobs` and `deletePackages` falls back to them as the request does.
+  Jobs scheduled before this version have no relays to remember.
+- The feedbacks of such a DVM are read on these relays too, where its jobs
+  stayed `pending`. Each DVM without a resolvable write relay now falls back on
+  its own, where one resolved DVM used to keep the bootstrap relays from being
+  read for the others of the job.
+
 ## 0.8.0
 
 - **Breaking**: require `sync_engine_shim_for_ndk: ^0.10.0` and

@@ -223,6 +223,8 @@ Every method takes the account it acts for. The signer is resolved from `ndk.acc
 
 `clearLocalAccountData` is a local reset, not a protocol-level forget: the requests still live on the relays, so an account whose signer is still loaded rebuilds them on its next `resync()`. Use `cancel` to actually retract a schedule.
 
+`dvmReadRelays` stands in for a DVM whose NIP-65 list cannot be found, for example a self-hosted one that is not announced on public relays. The request goes there, then its deletion, and the DVM's feedbacks are read there. No event carries these relays, so they are remembered on the device that scheduled the job and nowhere else: another device, or this one after `clearLocalAccountData`, cannot reach such a DVM to cancel.
+
 `deleteJobs` and `deletePackages` clear the history, they never stop a publication: every job must have settled (`published`, `failed`, `cancelled` or `error`), or nothing is deleted. The deletion leaves the DVMs out, since a DVM asked to cancel a request it already settled answers with an error feedback. A DVM whose request is still open, the job having been published through another one, is told to drop it. A job linked by a package is deleted with its package.
 
 ### Models
@@ -240,7 +242,7 @@ Every method takes the account it acts for. The signer is resolved from `ndk.acc
 
 The package follows a strict **raw vs computed** architecture:
 
-- **Raw** holds definitive facts. The signed events (kind:5905, kind:31234, kind:5, kind:7000) live in the **NDK persistent cache**; their decrypted payloads and deletion tombstones live in **Sembast**, keyed by event id. Raw is never dropped and never migrated.
+- **Raw** holds definitive facts. The signed events (kind:5905, kind:31234, kind:5, kind:7000) live in the **NDK persistent cache**; their decrypted payloads, deletion tombstones and the `dvmReadRelays` given for them live in **Sembast**, keyed by event id. Raw is never dropped and never migrated.
 - **Computed** holds the projections (jobs, packages, and the pending decryption queue), in **Sembast**, each record tagged with its owning account.
 
 A schema change therefore needs no migration script: the projections are dropped and recomputed from raw, per account and lazily, without network access or user action. This does mean the host must give `Ndk` a **persistent** `CacheManager`. See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design document.

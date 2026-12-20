@@ -98,6 +98,7 @@ void main() {
     String? message,
     int? createdAt,
     bool legacyEphemeralKey = false,
+    MockRelay? on,
   }) async {
     final senderKey = legacyEphemeralKey ? Bip340.generatePrivateKey() : dvm;
     final payload = jsonEncode({'status': status, 'message': ?message});
@@ -121,7 +122,10 @@ void main() {
       privateKey: dvm.privateKey!,
     );
     await ndk.broadcast
-        .broadcast(nostrEvent: signedFeedback, specificRelays: [relay.url])
+        .broadcast(
+          nostrEvent: signedFeedback,
+          specificRelays: [(on ?? relay).url],
+        )
         .broadcastDoneFuture;
   }
 
@@ -1895,6 +1899,159 @@ void main() {
         expect(jobs.single.status, JobStatus.published);
       },
     );
+  });
+
+  group('DVM known only by its dvmReadRelays', () {
+    late MockRelay dvmRelay;
+    late KeyPair unlistedDvm;
+
+    Future<SchedulePackageItem> itemFor(String content) async =>
+        SchedulePackageItem(
+          event: await ndk.accounts.getLoggedAccount()!.signer.sign(
+            Nip01Event(
+              pubKey: clientKey.publicKey,
+              kind: 1,
+              tags: [],
+              content: content,
+              createdAt: DateTime.now().millisecondsSinceEpoch ~/ 1000,
+            ),
+          ),
+          dvmPubkeys: [unlistedDvm.publicKey],
+          relays: [relay.url],
+          dvmReadRelays: [dvmRelay.url],
+        );
+
+    Future<ScheduledJob> scheduleNote(String content) async {
+      final item = await itemFor(content);
+      return scheduler.schedule(
+        item.event,
+        item.dvmPubkeys,
+        relays: item.relays,
+        dvmReadRelays: item.dvmReadRelays,
+        pubkey: clientKey.publicKey,
+      );
+    }
+
+    Future<Nip01Event> waitForDeletionOfRequests() async {
+      final filter = Filter(kinds: [5], authors: [clientKey.publicKey]);
+      await _waitFor(
+        () async => (await relayQueryOn(dvmRelay, filter)).isNotEmpty,
+      );
+      return (await relayQueryOn(dvmRelay, filter)).single;
+    }
+
+    /// Publishes through the shared [ndk], whose cache would otherwise hand
+    /// the feedback over without any relay being read.
+    Future<void> publishUncachedFeedback(
+      String jobId,
+      String status, {
+      required MockRelay on,
+    }) async {
+      await publishFeedback(
+        dvm: unlistedDvm,
+        jobId: jobId,
+        status: status,
+        on: on,
+      );
+      await ndk.config.cache.removeEvents(kinds: [7000]);
+    }
+
+    Future<void> dropComputed() async {
+      await sembast.StoreRef<String, Map<String, dynamic>>(
+        'nostr_event_scheduler/jobs',
+      ).drop(schedulerDb);
+      await sembast.StoreRef<String, int>(
+        'nostr_event_scheduler/schema_version',
+      ).record('built/${clientKey.publicKey}').delete(schedulerDb);
+    }
+
+    setUp(() async {
+      unlistedDvm = Bip340.generatePrivateKey();
+      dvmRelay = MockRelay(name: 'dvm relay', explicitPort: 9092);
+      await dvmRelay.startServer();
+    });
+
+    tearDown(() => dvmRelay.stopServer());
+
+    test('receives the cancellation of a job', () async {
+      final job = await scheduleNote('cancel me');
+
+      await scheduler.cancel(job.jobId, pubkey: clientKey.publicKey);
+
+      final deletion = await waitForDeletionOfRequests();
+      expect(deletion.getTags('e'), job.requestEventIds);
+      expect(deletion.getTags('p'), [unlistedDvm.publicKey]);
+    });
+
+    test('receives the cancellation of a job rebuilt from raw', () async {
+      final job = await scheduleNote('cancel me later');
+      await dropComputed();
+
+      await scheduler.cancel(job.jobId, pubkey: clientKey.publicKey);
+
+      final deletion = await waitForDeletionOfRequests();
+      expect(deletion.getTags('e'), job.requestEventIds);
+    });
+
+    test('receives the cancellation of a package, not its manifest', () async {
+      final package = await scheduler.schedulePackage(
+        [await itemFor('first'), await itemFor('second')],
+        content: 'unlisted DVM',
+        pubkey: clientKey.publicKey,
+      );
+
+      await scheduler.cancelPackage(
+        package.packageId,
+        pubkey: clientKey.publicKey,
+      );
+
+      final deletion = await waitForDeletionOfRequests();
+      expect(deletion.getTags('e'), package.requestEventIds);
+      expect(deletion.getTags('k'), ['5905']);
+    });
+
+    test('has its feedback read and its settled job deleted', () async {
+      final job = await scheduleNote('settle me');
+      await publishUncachedFeedback(job.jobId, 'published', on: dvmRelay);
+
+      await scheduler.resync(pubkey: clientKey.publicKey);
+
+      expect(
+        (await scheduler.listJobs(pubkey: clientKey.publicKey)).single.status,
+        JobStatus.published,
+      );
+
+      await scheduler.deleteJobs([job.jobId], pubkey: clientKey.publicKey);
+
+      final deletion = await waitForDeletionOfRequests();
+      expect(deletion.getTags('e'), job.requestEventIds);
+      expect(deletion.getTags('p'), isEmpty);
+    });
+
+    test('still has its feedback read on the bootstrap relays', () async {
+      final job = await scheduleNote('writes elsewhere');
+      await publishUncachedFeedback(job.jobId, 'scheduled', on: relay);
+
+      await scheduler.resync(pubkey: clientKey.publicKey);
+
+      expect(
+        (await scheduler.listJobs(pubkey: clientKey.publicKey)).single.status,
+        JobStatus.scheduled,
+      );
+    });
+
+    test('has its relays forgotten with the account', () async {
+      final store = sembast.StoreRef<String, List<Object?>>(
+        'nostr_event_scheduler/dvm_read_relays',
+      );
+      await scheduleNote('clear me');
+      await waitForRequestsOnRelay(1);
+      expect(await store.count(schedulerDb), 1);
+
+      await scheduler.clearLocalAccountData(pubkey: clientKey.publicKey);
+
+      expect(await store.count(schedulerDb), 0);
+    });
   });
 
   group('decryptPending', () {

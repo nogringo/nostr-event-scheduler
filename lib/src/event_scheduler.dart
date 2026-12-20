@@ -213,7 +213,9 @@ class EventScheduler {
   /// Listening for [pubkey] is stopped first. This is a local reset, not a
   /// protocol-level forget: the requests still live on the relays, so an
   /// account whose signer is still loaded rebuilds them on its next [resync].
-  /// Use [cancel] to actually retract a schedule.
+  /// Use [cancel] to actually retract a schedule. The `dvmReadRelays` given to
+  /// [schedule] are lost for good, so cancel first the jobs of a DVM reachable
+  /// only through them.
   ///
   /// The account's kind:5 deletions are left in the NDK cache: they are
   /// generic and dropping them would resurrect cancelled jobs.
@@ -311,8 +313,11 @@ class EventScheduler {
   /// all the account's NIP-65 relays (read + write) plus each DVM's read
   /// relays. Both are described as a [UrlSet] and resolved by the shim's
   /// worker, so a DVM whose relay list cannot be read right now delays
-  /// delivery instead of failing the call. [dvmReadRelays] is used only for a
-  /// DVM whose NIP-65 resolves to no read relay.
+  /// delivery instead of failing the call.
+  ///
+  /// [dvmReadRelays] stands in for a DVM whose NIP-65 resolves to no relay: the
+  /// request is sent there, then its deletion, and the DVM's feedbacks are read
+  /// there. It is remembered on this device only, since no event carries it.
   Future<ScheduledJob> schedule(
     Nip01Event event,
     List<String> dvmPubkeys, {
@@ -333,7 +338,7 @@ class EventScheduler {
     );
 
     for (final request in created.requests) {
-      await _saveRaw(request.event, created.payload);
+      await _saveRequest(request, created.payload);
     }
     await _store.putJob(created.job);
 
@@ -416,7 +421,7 @@ class EventScheduler {
 
     for (final result in created) {
       for (final request in result.requests) {
-        await _saveRaw(request.event, result.payload);
+        await _saveRequest(request, result.payload);
       }
       await _store.putJob(result.job);
     }
@@ -464,7 +469,10 @@ class EventScheduler {
 
     await _broadcast.broadcast(
       signedDeletion,
-      relaySet: _deletionRelaySet(pubkey, job.dvmPubkeys),
+      relaySet: await _deletionRelaySet(pubkey, {
+        for (final request in job.requests)
+          request.requestEventId: request.dvmPubkey,
+      }),
       pubkey: pubkey,
     );
 
@@ -491,20 +499,21 @@ class EventScheduler {
     // on their inbox relays, where a deletion tagging them all would reveal the
     // package and its size.
     if (package.requestEventIds.isNotEmpty) {
-      final dvmPubkeys = await _dvmPubkeysForRequestEventIds(
-        pubkey,
-        package.requestEventIds,
-      );
+      final requests = {
+        for (final requestEventId in package.requestEventIds)
+          requestEventId:
+              await _dvmPubkeyForRequestEventId(pubkey, requestEventId) ?? '',
+      };
       final requestDeletion = await _signDeletion(
         pubkey: pubkey,
         eventIds: package.requestEventIds,
         kinds: const [kindScheduleRequest],
         content: 'cancel package',
-        dvmPubkeys: dvmPubkeys,
+        dvmPubkeys: requests.values,
       );
       await _broadcast.broadcast(
         requestDeletion,
-        relaySet: _deletionRelaySet(pubkey, dvmPubkeys),
+        relaySet: await _deletionRelaySet(pubkey, requests),
         pubkey: pubkey,
       );
 
@@ -934,6 +943,9 @@ class EventScheduler {
   /// a request, so one request per job keeps each coverage as jobs come and go.
   Future<void> _declareFeedbackNow(String pubkey) async {
     final jobs = await _jobsAwaitingFeedback(pubkey);
+    final dvmReadRelays = await _store.getDvmReadRelays(
+      jobs.expand((job) => job.requestEventIds),
+    );
     final declaration = _declarations[pubkey];
     if (declaration == null) return;
 
@@ -949,7 +961,7 @@ class EventScheduler {
           filters: [
             _feedbackFilter([job.jobId]),
           ],
-          relays: _feedbackRelaySet(job.dvmPubkeys),
+          relays: _feedbackRelaySet(job, dvmReadRelays),
           authPubkey: pubkey,
         ),
       );
@@ -1011,14 +1023,23 @@ class EventScheduler {
         UrlsUnavailable() => const [],
       };
 
-  /// Where [dvmPubkeys] publish their kind:7000: their own NIP-65 write relays,
-  /// a feedback carrying no `p` tag to route on.
-  UrlSet _feedbackRelaySet(Iterable<String> dvmPubkeys) => _orBootstrap(
-    UrlSet.union([
-      for (final dvmPubkey in {...dvmPubkeys})
-        if (dvmPubkey.isNotEmpty) UrlSet.outbox(dvmPubkey),
-    ]),
-  );
+  /// Where [job]'s DVMs publish their kind:7000: their own NIP-65 write relays,
+  /// a feedback carrying no `p` tag to route on. A DVM without any is looked for
+  /// on its [dvmReadRelays], keyed by request, and on the bootstrap relays:
+  /// where it reads need not be where it writes.
+  UrlSet _feedbackRelaySet(
+    ScheduledJob job,
+    Map<String, List<String>> dvmReadRelays,
+  ) => UrlSet.union([
+    for (final request in job.requests)
+      UrlSet.fallback([
+        UrlSet.outbox(request.dvmPubkey),
+        UrlSet.explicit([
+          ...?dvmReadRelays[request.requestEventId],
+          ..._ndk.config.bootstrapRelays,
+        ]),
+      ]),
+  ]);
 
   UrlSet _orBootstrap(UrlSet set) =>
       UrlSet.fallback([set, UrlSet.explicit(_ndk.config.bootstrapRelays)]);
@@ -1471,7 +1492,11 @@ class EventScheduler {
         _CreatedJobRequest(
           dvmPubkey: dvmPubkey,
           event: await signer.sign(requestEvent),
-          relaySet: _requestRelaySet(pubkey, dvmPubkey, dvmReadRelays),
+          relaySet: UrlSet.union([
+            UrlSet.nip65(pubkey),
+            _dvmInbox(dvmPubkey, dvmReadRelays ?? const []),
+          ]),
+          dvmReadRelays: dvmReadRelays ?? const [],
         ),
       );
     }
@@ -1542,12 +1567,21 @@ class EventScheduler {
     );
     await _broadcast.broadcast(
       deletion,
-      relaySet: _deletionRelaySet(pubkey, requests.values),
+      relaySet: await _deletionRelaySet(pubkey, requests),
       pubkey: pubkey,
     );
     for (final requestEventId in requests.keys) {
       await _store.putTombstone(requestEventId, deletionEventId: deletion.id);
     }
+  }
+
+  /// The relays come first: a replay may build the job as soon as its request
+  /// is in the cache.
+  Future<void> _saveRequest(_CreatedJobRequest request, String payload) async {
+    if (request.dvmReadRelays.isNotEmpty) {
+      await _store.putDvmReadRelays(request.event.id, request.dvmReadRelays);
+    }
+    await _saveRaw(request.event, payload);
   }
 
   /// Writes a locally created event and its plaintext to the raw tier.
@@ -1573,19 +1607,12 @@ class EventScheduler {
     return userRelayList?.writeUrls.toList() ?? [];
   }
 
-  /// Where a kind:5905 request goes: the account's own relays plus the read
-  /// relays the DVM publishes, with [dvmReadRelays] as a last resort.
-  UrlSet _requestRelaySet(
-    String pubkey,
-    String dvmPubkey,
-    List<String>? dvmReadRelays,
-  ) {
-    return UrlSet.union([
-      UrlSet.nip65(pubkey),
-      UrlSet.fallback([
-        UrlSet.inbox(dvmPubkey),
-        UrlSet.explicit(dvmReadRelays ?? const []),
-      ]),
+  /// The read relays [dvmPubkey] publishes, with [dvmReadRelays] as a last
+  /// resort.
+  UrlSet _dvmInbox(String dvmPubkey, Iterable<String> dvmReadRelays) {
+    return UrlSet.fallback([
+      UrlSet.inbox(dvmPubkey),
+      UrlSet.explicit(dvmReadRelays.toList()),
     ]);
   }
 
@@ -1596,11 +1623,24 @@ class EventScheduler {
     return UrlSet.fallback([UrlSet.private(pubkey), UrlSet.nip65(pubkey)]);
   }
 
-  UrlSet _deletionRelaySet(String pubkey, Iterable<String> dvmPubkeys) {
+  /// Where the kind:5 retracting [requests], keyed by event id to their DVM,
+  /// goes: wherever they were sent.
+  Future<UrlSet> _deletionRelaySet(
+    String pubkey,
+    Map<String, String> requests,
+  ) async {
+    final dvmReadRelays = await _store.getDvmReadRelays(requests.keys);
+    final relaysByDvm = <String, Set<String>>{};
+    for (final MapEntry(key: eventId, value: dvmPubkey) in requests.entries) {
+      if (dvmPubkey.isEmpty) continue;
+      (relaysByDvm[dvmPubkey] ??= {}).addAll(
+        dvmReadRelays[eventId] ?? const [],
+      );
+    }
     return UrlSet.union([
       UrlSet.nip65(pubkey),
-      for (final dvmPubkey in {...dvmPubkeys})
-        if (dvmPubkey.isNotEmpty) UrlSet.inbox(dvmPubkey),
+      for (final MapEntry(key: dvmPubkey, value: relays) in relaysByDvm.entries)
+        _dvmInbox(dvmPubkey, relays),
     ]);
   }
 
@@ -1622,22 +1662,6 @@ class EventScheduler {
     );
     if (events.isEmpty) return null;
     return events.first.getFirstTag('p');
-  }
-
-  Future<Set<String>> _dvmPubkeysForRequestEventIds(
-    String pubkey,
-    Iterable<String> requestEventIds,
-  ) async {
-    final dvmPubkeys = <String>{};
-    for (final requestEventId in requestEventIds) {
-      final dvmPubkey = await _dvmPubkeyForRequestEventId(
-        pubkey,
-        requestEventId,
-      );
-      if (dvmPubkey == null || dvmPubkey.isEmpty) continue;
-      dvmPubkeys.add(dvmPubkey);
-    }
-    return dvmPubkeys;
   }
 
   String? _jobIdOf(String payload) {
@@ -1783,10 +1807,12 @@ class _CreatedJobRequest {
   final String dvmPubkey;
   final Nip01Event event;
   final UrlSet relaySet;
+  final List<String> dvmReadRelays;
 
   _CreatedJobRequest({
     required this.dvmPubkey,
     required this.event,
     required this.relaySet,
+    required this.dvmReadRelays,
   });
 }

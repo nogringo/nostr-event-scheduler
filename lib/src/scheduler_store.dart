@@ -13,11 +13,13 @@ import 'models/scheduled_package.dart';
 ///
 /// Records fall in two tiers (prefix omitted below).
 ///
-/// Raw: definitive facts derived from immutable Nostr events. Keyed by event
-/// id, never dropped, never migrated, and carrying no account: attribution to
-/// an account is always read back from the signed events themselves.
+/// Raw: definitive facts about immutable Nostr events. Keyed by event id, never
+/// dropped, never migrated, and carrying no account: attribution to an account
+/// is always read back from the signed events themselves.
 /// - `decrypted_payloads`: eventId -> decrypted payload
 /// - `tombstones`: requestEventId -> deletion metadata
+/// - `dvm_read_relays`: requestEventId -> relays the caller gave for its DVM,
+///   which no event carries
 ///
 /// Computed: projections rebuilt from raw. Dropped and recomputed on every
 /// schema bump, so their shape may change freely.
@@ -35,6 +37,7 @@ class SchedulerStore {
   static const String _kPendingDecryption =
       '${_kStorePrefix}pending_decryption';
   static const String _kTombstones = '${_kStorePrefix}tombstones';
+  static const String _kDvmReadRelays = '${_kStorePrefix}dvm_read_relays';
   static const String _kJobs = '${_kStorePrefix}jobs';
   static const String _kPackages = '${_kStorePrefix}packages';
   static const String _kSchemaVersion = '${_kStorePrefix}schema_version';
@@ -46,6 +49,7 @@ class SchedulerStore {
   final StoreRef<String, String> _decryptedPayloads;
   final StoreRef<String, String> _pendingDecryption;
   final StoreRef<String, Map<String, dynamic>> _tombstones;
+  final StoreRef<String, List<Object?>> _dvmReadRelays;
   final StoreRef<String, Map<String, dynamic>> _jobs;
   final StoreRef<String, Map<String, dynamic>> _packages;
   final StoreRef<String, int> _meta;
@@ -54,6 +58,7 @@ class SchedulerStore {
     : _decryptedPayloads = StoreRef<String, String>(_kDecryptedPayloads),
       _pendingDecryption = StoreRef<String, String>(_kPendingDecryption),
       _tombstones = stringMapStoreFactory.store(_kTombstones),
+      _dvmReadRelays = StoreRef<String, List<Object?>>(_kDvmReadRelays),
       _jobs = stringMapStoreFactory.store(_kJobs),
       _packages = stringMapStoreFactory.store(_kPackages),
       _meta = StoreRef<String, int>(_kSchemaVersion);
@@ -126,6 +131,35 @@ class SchedulerStore {
 
   Future<void> _removeTombstones(Iterable<String> requestEventIds) async {
     await _tombstones.records(requestEventIds.toList()).delete(_db);
+  }
+
+  // --------------------------------------------------------------------------
+  // Raw - DVM read relays
+  // --------------------------------------------------------------------------
+
+  Future<void> putDvmReadRelays(
+    String requestEventId,
+    List<String> relays,
+  ) async {
+    await _dvmReadRelays.record(requestEventId).put(_db, relays);
+  }
+
+  /// The relays given for each of [requestEventIds], without the requests that
+  /// were given none.
+  Future<Map<String, List<String>>> getDvmReadRelays(
+    Iterable<String> requestEventIds,
+  ) async {
+    final snapshots = await _dvmReadRelays
+        .records(requestEventIds.toList())
+        .getSnapshots(_db);
+    return {
+      for (final snapshot in snapshots.nonNulls)
+        snapshot.key: snapshot.value.cast<String>(),
+    };
+  }
+
+  Future<void> _removeDvmReadRelays(Iterable<String> requestEventIds) async {
+    await _dvmReadRelays.records(requestEventIds.toList()).delete(_db);
   }
 
   // --------------------------------------------------------------------------
@@ -262,12 +296,14 @@ class SchedulerStore {
     final ids = eventIds.toList();
     await _removeDecryptedPayloads(ids);
     await _removeTombstones(ids);
+    await _removeDvmReadRelays(ids);
   }
 
   /// Drops every store owned by the package, all accounts included.
   Future<void> clearAll() async {
     await _decryptedPayloads.drop(_db);
     await _tombstones.drop(_db);
+    await _dvmReadRelays.drop(_db);
     await _jobs.drop(_db);
     await _packages.drop(_db);
     await _pendingDecryption.drop(_db);

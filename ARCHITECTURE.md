@@ -13,7 +13,7 @@ The package is built around a strict separation between **raw data** and **compu
 ## Core Principles
 
 1. **Local-first**: Every operation is persisted locally before any network attempt. The app works fully offline.
-2. **Raw vs Computed**: Raw holds definitive facts, that is the signed events plus what is derived from them and is itself immutable (their decrypted payloads and deletion tombstones). Computed holds the projections. Raw is never dropped and never migrated; computed is dropped and recomputed on every schema change, so a schema bump needs no migration script.
+2. **Raw vs Computed**: Raw holds definitive facts, that is the signed events plus what is derived from them and is itself immutable (their decrypted payloads and deletion tombstones), and the relays the caller gave to reach a request's DVM. Computed holds the projections. Raw is never dropped and never migrated; computed is dropped and recomputed on every schema change, so a schema bump needs no migration script.
 3. **Multi-account**: Every method is scoped to an explicit account `pubkey`. The logged account is never used implicitly, so one instance serves as many accounts as the host loads in `ndk.accounts`.
 4. **Offline signer support**: If the signer is unavailable (e.g. NIP-46 remote signer disconnected), encrypted events are queued for later decryption. The app continues to work with already-decrypted data.
 5. **Controlled network access**: Listening to relays is explicit and per account (`startListening` / `stopListening`). The scheduler instance can be used entirely offline or on-demand via manual `resync()`.
@@ -45,12 +45,13 @@ Because recomputing reads this cache, the host **must** give `Ndk` a persistent 
 
 ### Sembast Stores
 
-The scheduler owns six Sembast stores, all prefixed with `nostr_event_scheduler/`:
+The scheduler owns seven Sembast stores, all prefixed with `nostr_event_scheduler/`:
 
 | Store | Key | Value | Tier |
 |-------|-----|-------|------|
 | `decrypted_payloads` | Event ID (`String`) | Decrypted JSON payload (`String`) | **Raw** |
 | `tombstones` | Request Event ID (`String`) | Deletion metadata (`Map`) | **Raw** |
+| `dvm_read_relays` | Request Event ID (`String`) | Relay URLs (`List`) | **Raw** |
 | `jobs` | Job ID (`String`) | `ScheduledJob` (`Map`) | **Computed** |
 | `packages` | Package ID (`String`) | `ScheduledPackage` (`Map`) | **Computed** |
 | `pending_decryption` | Event ID (`String`) | Owner pubkey (`String`) | **Computed** |
@@ -65,6 +66,10 @@ The plaintext of `kind:5905`, `kind:31234` and `kind:7000` events. A given event
 #### `tombstones` (raw)
 
 Known deletions (`kind:5` tagging a request or a manifest). Lets the scheduler skip a cancelled event without querying the network, and keeps a cancelled job cancelled across a recompute.
+
+#### `dvm_read_relays` (raw)
+
+The `dvmReadRelays` given to `schedule` or to a package item, for the requests that were given some. They stand in for a DVM whose NIP-65 resolves to no relay, and the job must stay cancellable after a restart. No event carries them, so a recompute could not find them again: that is why they are raw and not a field of the job. For the same reason they never reach another device, and clearing the account's local data loses them.
 
 #### `jobs` and `packages` (computed)
 
@@ -242,8 +247,8 @@ One method covers both cases: a single-DVM schedule is `schedule(event, [dvm])`.
 3. `relays` (payload DVM) falls back to the user's NIP-65 write relays.
 4. Builds the JSON payload **once** (`job_id`, `schedule_at`, `signed_event`, `relays`): every DVM receives the exact same payload.
 5. For each DVM (duplicates removed): encrypts the payload with NIP-44 for that DVM and creates and signs a `kind:5905` event.
-6. Writes each request to raw (`cache.saveEvent` plus its plaintext in `decrypted_payloads`) and the computed job in `jobs`.
-7. Broadcasts every request via `OfflineBroadcast` to the account's NIP-65 relays (read + write) plus the target DVM's read relays. Throws if no relays are found.
+6. Writes each request to raw (its `dvmReadRelays` in `dvm_read_relays`, then `cache.saveEvent` plus its plaintext in `decrypted_payloads`) and the computed job in `jobs`.
+7. Broadcasts every request via `OfflineBroadcast` to the account's NIP-65 relays (read + write) plus the target DVM's read relays, or `dvmReadRelays` when its NIP-65 resolves to none. Throws if no relays are found.
 8. Updates the live `kind:7000` subscription to include the new job ID (a single `r` value regardless of the number of DVMs).
 
 ```dart
@@ -252,7 +257,7 @@ Future<void> cancel(String jobId, {required String pubkey});
 
 1. Looks up the job and rejects it if it belongs to another account.
 2. Resolves the broadcast relays, then creates and signs **one** `kind:5` deletion event tagging every `kind:5905` request of the job. Relays are resolved first because saving the deletion hides its targets from the cache's visibility rules.
-3. Broadcasts it via `OfflineBroadcast` to the account's relays plus every DVM's read relays.
+3. Broadcasts it via `OfflineBroadcast` to the account's relays plus every DVM's read relays, with the same `dvmReadRelays` fallback as the request.
 4. Records one tombstone per request and removes the job.
 
 ```dart
@@ -302,7 +307,7 @@ Stream<SyncState> get syncState;
 
 ### SchedulerStore
 
-Private Sembast wrapper around the six stores. Handles JSON serialization, the raw and computed split, and account-scoped reads and deletes.
+Private Sembast wrapper around the seven stores. Handles JSON serialization, the raw and computed split, and account-scoped reads and deletes.
 
 ### Multi-device Sync
 
@@ -312,7 +317,7 @@ The declared requests are:
 
 1. `{authors: [pubkey], kinds: [5905, 31234, 5]}`, on the account's NIP-65 write relays.
 2. `{authors: [pubkey], kinds: [31234, 5]}`, on the account's NIP-37 private relays (`kind:10013`), declared only when it publishes some. Manifests are written there and nowhere else, so this is the only branch that finds them; request 1 still reads `kind:31234` on the NIP-65 relays, for the manifests written before the account had a `kind:10013`, or by a client without NIP-37.
-3. `{kinds: [7000], #r: [job ids]}`, on the NIP-65 write relays of the DVMs of the account's jobs, a feedback carrying no `p` tag to route on. The job ids identify the request, so a new job means releasing that handle and declaring the new one.
+3. `{kinds: [7000], #r: [job ids]}`, on the NIP-65 write relays of the DVMs of the account's jobs, a feedback carrying no `p` tag to route on. A DVM whose list resolves to none is read on its `dvmReadRelays` and on the bootstrap relays. The job ids identify the request, so a new job means releasing that handle and declaring the new one.
 
 All three name the account in `authPubkey`, so they authenticate under it (NIP-42) and their coverage is filed under it, which a private relay requires. The NDK subscriptions carry the same identity through `RelayAuth.require`, and the private relays get one of their own for `{kinds: [31234, 5]}`. Relay lists that resolve to nothing fall back to `ndk.config.bootstrapRelays`, except the private list: no `kind:10013` simply means no private branch.
 

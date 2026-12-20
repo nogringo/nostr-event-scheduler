@@ -21,7 +21,8 @@ class SchedulePackageItem {
   /// If omitted, falls back to the user's NIP-65 write relays.
   final List<String>? relays;
 
-  /// Fallback DVM read relays used when a DVM's NIP-65 list is unavailable.
+  /// Relays standing in for a DVM whose NIP-65 resolves to none, for this job's
+  /// requests, their deletion and the DVM's feedbacks.
   final List<String>? dvmReadRelays;
 
   SchedulePackageItem({
