@@ -39,7 +39,7 @@ class EventScheduler {
   final Map<String, _AccountSync> _sync = {};
   final Map<String, _AccountDeclaration> _declarations = {};
   final Map<String, Timer> _feedbackTimers = {};
-  final Set<Future<void>> _feedbackUpdates = {};
+  final Set<Future<void>> _liveUpdates = {};
   final Map<String, Future<void>> _declareLocks = {};
   final Map<String, Future<void>> _building = {};
   final Map<String, Future<void>> _replaying = {};
@@ -96,7 +96,7 @@ class EventScheduler {
       throw StateError('No account loaded for $pubkey');
     }
 
-    final state = _AccountSync();
+    final state = _AccountSync(_ndk, _onRawEvent);
     _sync[pubkey] = state;
 
     try {
@@ -105,31 +105,8 @@ class EventScheduler {
       await _holdSync(pubkey);
       state.syncHeld = true;
 
-      for (final kind in [
-        kindScheduleRequest,
-        kindPackageManifest,
-        kindDeletion,
-      ]) {
-        final response = _ndk.requests.subscription(
-          filter: Filter(authors: [pubkey], kinds: [kind]),
-          cacheWrite: true,
-          auth: _authOf(pubkey),
-        );
-        state.responses.add(response);
-        state.subscriptions.add(response.stream.listen(_onRawEvent));
-      }
-
-      final privateRelays = await _cachedUrls(UrlSet.private(pubkey));
-      if (privateRelays.isNotEmpty) {
-        final response = _ndk.requests.subscription(
-          filter: _manifestFilter(pubkey),
-          explicitRelays: privateRelays,
-          cacheWrite: true,
-          auth: _authOf(pubkey),
-        );
-        state.responses.add(response);
-        state.subscriptions.add(response.stream.listen(_onRawEvent));
-      }
+      await _followOwnEvents(pubkey);
+      await _followPrivateManifests(pubkey);
     } catch (_) {
       // Never leave a half-started account registered: the guard above would
       // then make every retry a no-op.
@@ -155,7 +132,7 @@ class EventScheduler {
     if (state == null) return;
 
     _feedbackTimers.remove(pubkey)?.cancel();
-    await state.dispose(_ndk);
+    await state.dispose();
     if (state.syncHeld) await _releaseSync(pubkey);
   }
 
@@ -740,7 +717,7 @@ class EventScheduler {
     // An update past its timer still reads the store, which the caller is free
     // to close once this returns.
     await Future.wait([
-      for (final update in _feedbackUpdates.toList()) update.catchError((_) {}),
+      for (final update in _liveUpdates.toList()) update.catchError((_) {}),
     ]);
 
     // A resync still in flight holds declarations of its own.
@@ -912,6 +889,7 @@ class EventScheduler {
         relays: _orBootstrap(UrlSet.outbox(pubkey)),
         authPubkey: pubkey,
       ),
+      onSynced: () => _runLiveUpdate(_followOwnEvents(pubkey)),
     );
     declaration.manifests ??= _register(
       pubkey,
@@ -920,6 +898,7 @@ class EventScheduler {
         relays: UrlSet.private(pubkey),
         authPubkey: pubkey,
       ),
+      onSynced: () => _runLiveUpdate(_followPrivateManifests(pubkey)),
     );
     await _declareFeedbackNow(pubkey);
   }
@@ -964,7 +943,9 @@ class EventScheduler {
           relays: _feedbackRelaySet(job, dvmReadRelays),
           authPubkey: pubkey,
         ),
-        onPassDone: () => _followResolvedRelays(pubkey),
+        onSynced: () => _followResolvedRelays(pubkey),
+        // One DVM without a resolvable list fails the request for all of them.
+        onFailed: () => _followResolvedRelays(pubkey),
       );
     }
   }
@@ -986,7 +967,8 @@ class EventScheduler {
   _DeclaredRequest _register(
     String pubkey,
     SyncRequest request, {
-    void Function()? onPassDone,
+    void Function()? onSynced,
+    void Function()? onFailed,
   }) {
     final handle = _syncEngine.ensure(request);
     late final _DeclaredRequest declared;
@@ -996,10 +978,8 @@ class EventScheduler {
       subscription: _syncEngine.watchStatus(handle).listen((status) {
         _emitSyncState(pubkey);
 
-        if (status.phase
-            case SyncRequestPhase.synced || SyncRequestPhase.failed) {
-          onPassDone?.call();
-        }
+        if (status.phase == SyncRequestPhase.synced) onSynced?.call();
+        if (status.phase == SyncRequestPhase.failed) onFailed?.call();
 
         final progress = status.progress;
         if (progress == null || progress.eventCount == 0) return;
@@ -1054,7 +1034,7 @@ class EventScheduler {
 
   /// The relays of [_feedbackRelaySet] for all [jobs], read from the NDK cache.
   /// A DVM whose list is not there yet is followed on its fallback meanwhile.
-  Future<List<String>> _cachedFeedbackRelays(List<ScheduledJob> jobs) async {
+  Future<Set<String>> _cachedFeedbackRelays(List<ScheduledJob> jobs) async {
     final dvmReadRelays = await _store.getDvmReadRelays(
       jobs.expand((job) => job.requestEventIds),
     );
@@ -1070,21 +1050,11 @@ class EventScheduler {
             : _feedbackFallback(dvmReadRelays[request.requestEventId]),
       );
     }
-    return relays.toList()..sort();
+    return relays;
   }
 
   UrlSet _orBootstrap(UrlSet set) =>
       UrlSet.fallback([set, UrlSet.explicit(_ndk.config.bootstrapRelays)]);
-
-  bool _sameStrings(Iterable<String>? a, Iterable<String>? b) {
-    final left = a?.toList() ?? const [];
-    final right = b?.toList() ?? const [];
-    if (left.length != right.length) return false;
-    for (var i = 0; i < left.length; i++) {
-      if (left[i] != right[i]) return false;
-    }
-    return true;
-  }
 
   AuthPolicy? _authOf(String pubkey) {
     final account = _ndk.accounts.accounts[pubkey];
@@ -1422,8 +1392,48 @@ class EventScheduler {
   }
 
   // --------------------------------------------------------------------------
-  // Internals - Feedback subscription
+  // Internals - Live subscriptions
   // --------------------------------------------------------------------------
+
+  /// Tracks [update] for [dispose] to wait for.
+  void _runLiveUpdate(Future<void> update) {
+    _liveUpdates.add(update);
+    unawaited(update.whenComplete(() => _liveUpdates.remove(update)));
+  }
+
+  /// Follows what [pubkey]'s other devices publish on its NIP-65 write relays,
+  /// or on the bootstrap relays until the NDK cache knows them.
+  Future<void> _followOwnEvents(String pubkey) async {
+    final state = _sync[pubkey];
+    if (state == null) return;
+
+    final outbox = await _cachedUrls(UrlSet.outbox(pubkey));
+    await state.own.follow(
+      [
+        for (final kind in [
+          kindScheduleRequest,
+          kindPackageManifest,
+          kindDeletion,
+        ])
+          Filter(authors: [pubkey], kinds: [kind]),
+      ],
+      relays: outbox.isNotEmpty ? outbox : _ndk.config.bootstrapRelays,
+      auth: _authOf(pubkey),
+    );
+  }
+
+  /// Only run on listening and after a pass that decrypted the list: reading
+  /// it may otherwise prompt the signer.
+  Future<void> _followPrivateManifests(String pubkey) async {
+    final state = _sync[pubkey];
+    if (state == null) return;
+
+    await state.manifests.follow(
+      [_manifestFilter(pubkey)],
+      relays: await _cachedUrls(UrlSet.private(pubkey)),
+      auth: _authOf(pubkey),
+    );
+  }
 
   /// A feedback landing while [dispose] runs must not arm a timer it already
   /// went past.
@@ -1432,9 +1442,7 @@ class EventScheduler {
     _feedbackTimers[pubkey]?.cancel();
     _feedbackTimers[pubkey] = Timer(const Duration(milliseconds: 500), () {
       _feedbackTimers.remove(pubkey);
-      final update = _updateFeedbackTargets(pubkey);
-      _feedbackUpdates.add(update);
-      unawaited(update.whenComplete(() => _feedbackUpdates.remove(update)));
+      _runLiveUpdate(_updateFeedbackTargets(pubkey));
     });
   }
 
@@ -1452,35 +1460,22 @@ class EventScheduler {
   Future<void> _updateFeedbackTargets(String pubkey) =>
       _declaring(pubkey, () async {
         await _declareFeedbackNow(pubkey);
-        await _subscribeFeedbackNow(pubkey);
+        await _followFeedbackNow(pubkey);
       });
 
-  Future<void> _subscribeFeedbackNow(String pubkey) async {
+  Future<void> _followFeedbackNow(String pubkey) async {
     final state = _sync[pubkey];
     if (state == null) return;
 
     final jobs = await _jobsAwaitingFeedback(pubkey);
-    final jobIds = [for (final job in jobs) job.jobId];
-    final relays = await _cachedFeedbackRelays(jobs);
-    if (_sameStrings(jobIds, state.feedbackJobIds) &&
-        _sameStrings(relays, state.feedbackRelays)) {
-      return;
-    }
-
-    await state.closeFeedback(_ndk);
-    // Listening may have stopped meanwhile, and nothing would close this one.
-    if (jobIds.isEmpty || !identical(_sync[pubkey], state)) return;
-
-    final response = _ndk.requests.subscription(
-      filter: _feedbackFilter(jobIds),
-      explicitRelays: relays,
-      cacheWrite: true,
+    await state.feedback.follow(
+      [
+        if (jobs.isNotEmpty)
+          _feedbackFilter([for (final job in jobs) job.jobId]),
+      ],
+      relays: await _cachedFeedbackRelays(jobs),
       auth: _authOf(pubkey),
     );
-    state.feedbackJobIds = jobIds;
-    state.feedbackRelays = relays;
-    state.feedbackRequestId = response.requestId;
-    state.feedbackSubscription = response.stream.listen(_onRawEvent);
   }
 
   // --------------------------------------------------------------------------
@@ -1760,39 +1755,82 @@ class EventScheduler {
 
 /// Relay subscriptions held for one listened account.
 class _AccountSync {
-  final List<NdkResponse> responses = [];
-  final List<StreamSubscription<Nip01Event>> subscriptions = [];
-  String? feedbackRequestId;
-  StreamSubscription<Nip01Event>? feedbackSubscription;
-  List<String> feedbackJobIds = const [];
-  List<String> feedbackRelays = const [];
+  final _LiveSubscription own;
+  final _LiveSubscription manifests;
+  final _LiveSubscription feedback;
 
   /// Whether listening took a hold on the account's sync requests.
   bool syncHeld = false;
 
-  Future<void> dispose(Ndk ndk) async {
-    for (final sub in subscriptions) {
-      await sub.cancel();
-    }
-    subscriptions.clear();
+  _AccountSync(Ndk ndk, void Function(Nip01Event) onEvent)
+    : own = _LiveSubscription(ndk, onEvent),
+      manifests = _LiveSubscription(ndk, onEvent),
+      feedback = _LiveSubscription(ndk, onEvent);
 
-    for (final response in responses) {
-      await ndk.requests.closeSubscription(response.requestId);
-    }
-    responses.clear();
+  Future<void> dispose() =>
+      Future.wait([own.close(), manifests.close(), feedback.close()]);
+}
 
-    await closeFeedback(ndk);
+/// A live subscription that moves as its filters or its relays change.
+class _LiveSubscription {
+  final Ndk _ndk;
+  final void Function(Nip01Event) _onEvent;
+
+  List<(NdkResponse, StreamSubscription<Nip01Event>)> _opened = [];
+  String? _target;
+  bool _closed = false;
+
+  _LiveSubscription(this._ndk, this._onEvent);
+
+  /// Opens one NDK subscription per filter in place of the current ones, unless
+  /// they already cover this. No filter or no relay opens nothing.
+  Future<void> follow(
+    List<Filter> filters, {
+    required Iterable<String> relays,
+    required AuthPolicy? auth,
+  }) async {
+    final urls = {...relays}.toList()..sort();
+    final target = jsonEncode([filters, urls]);
+    if (_closed || target == _target) return;
+
+    final previous = _opened;
+    _target = target;
+    _opened = [
+      // NDK takes an empty relay list for its bootstrap relays.
+      if (urls.isNotEmpty)
+        for (final filter in filters) _open(filter, urls, auth),
+    ];
+    await _closeAll(previous);
   }
 
-  Future<void> closeFeedback(Ndk ndk) async {
-    if (feedbackRequestId != null) {
-      await ndk.requests.closeSubscription(feedbackRequestId!);
-      feedbackRequestId = null;
+  Future<void> close() async {
+    _closed = true;
+    final previous = _opened;
+    _opened = [];
+    await _closeAll(previous);
+  }
+
+  (NdkResponse, StreamSubscription<Nip01Event>) _open(
+    Filter filter,
+    List<String> relays,
+    AuthPolicy? auth,
+  ) {
+    final response = _ndk.requests.subscription(
+      filter: filter,
+      explicitRelays: relays,
+      cacheWrite: true,
+      auth: auth,
+    );
+    return (response, response.stream.listen(_onEvent));
+  }
+
+  Future<void> _closeAll(
+    List<(NdkResponse, StreamSubscription<Nip01Event>)> opened,
+  ) async {
+    for (final (response, subscription) in opened) {
+      await subscription.cancel();
+      await _ndk.requests.closeSubscription(response.requestId);
     }
-    await feedbackSubscription?.cancel();
-    feedbackSubscription = null;
-    feedbackJobIds = const [];
-    feedbackRelays = const [];
   }
 }
 

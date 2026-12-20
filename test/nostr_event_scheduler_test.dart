@@ -132,7 +132,10 @@ void main() {
 
   /// Puts an encrypted kind:5905 on the relay behind the scheduler's back, as
   /// another device would, and answers its job id.
-  Future<String> publishScheduleRequest({required KeyPair dvm}) async {
+  Future<String> publishScheduleRequest({
+    required KeyPair dvm,
+    MockRelay? on,
+  }) async {
     final targetEvent = Nip01Event(
       pubKey: clientKey.publicKey,
       kind: 1,
@@ -185,7 +188,10 @@ void main() {
     );
 
     await ndk.broadcast
-        .broadcast(nostrEvent: signedRequest, specificRelays: [relay.url])
+        .broadcast(
+          nostrEvent: signedRequest,
+          specificRelays: [(on ?? relay).url],
+        )
         .broadcastDoneFuture;
 
     return jobId;
@@ -1901,6 +1907,126 @@ void main() {
         expect(jobs.single.status, JobStatus.published);
       },
     );
+  });
+
+  group('live events of an account writing off the bootstrap relays', () {
+    late MockRelay ownRelay;
+    late MockRelay movedRelay;
+
+    Future<void> publishUncached(
+      int kind, {
+      List<List<String>> tags = const [],
+      String content = '',
+      Duration later = Duration.zero,
+      MockRelay? on,
+    }) async {
+      final event = Nip01Utils.signWithPrivateKey(
+        event: Nip01Event(
+          pubKey: clientKey.publicKey,
+          kind: kind,
+          tags: tags,
+          content: content,
+          createdAt: DateTime.now().add(later).millisecondsSinceEpoch ~/ 1000,
+        ),
+        privateKey: clientKey.privateKey!,
+      );
+      await ndk.broadcast
+          .broadcast(nostrEvent: event, specificRelays: [(on ?? relay).url])
+          .broadcastDoneFuture;
+      await ndk.config.cache.removeEvents(ids: [event.id]);
+    }
+
+    // Later than the list the mock relay serves for the account.
+    Future<void> publishWriteRelay(MockRelay target, {required int seconds}) =>
+        publishUncached(
+          Nip65.kKind,
+          tags: [
+            ['r', target.url],
+          ],
+          later: Duration(seconds: seconds),
+        );
+
+    Future<String> encryptToSelf(String plaintext) => Nip44.encryptMessage(
+      plaintext,
+      clientKey.privateKey!,
+      clientKey.publicKey,
+    );
+
+    Future<void> waitForJob(String jobId) => _waitFor(
+      () async => (await scheduler.listJobs(
+        pubkey: clientKey.publicKey,
+      )).any((job) => job.jobId == jobId),
+    );
+
+    setUp(() async {
+      ownRelay = MockRelay(name: 'own relay', explicitPort: 9094);
+      movedRelay = MockRelay(name: 'moved relay', explicitPort: 9095);
+      await ownRelay.startServer();
+      await movedRelay.startServer();
+    });
+
+    tearDown(() async {
+      await ownRelay.stopServer();
+      await movedRelay.stopServer();
+    });
+
+    test('are received without a resync', () async {
+      await publishWriteRelay(ownRelay, seconds: 5);
+      await scheduler.startListening(pubkey: clientKey.publicKey);
+      await Future.delayed(const Duration(milliseconds: 500));
+
+      final jobId = await publishScheduleRequest(dvm: dvmKey, on: ownRelay);
+
+      await waitForJob(jobId);
+    });
+
+    test('follow the account to its new write relay', () async {
+      await publishWriteRelay(ownRelay, seconds: 5);
+      await scheduler.startListening(pubkey: clientKey.publicKey);
+      await Future.delayed(const Duration(milliseconds: 500));
+
+      // The sync engine trusts a list for an hour, unless the cache moved on.
+      await publishWriteRelay(movedRelay, seconds: 10);
+      await relayQuery(
+        Filter(authors: [clientKey.publicKey], kinds: [Nip65.kKind]),
+      ).then(ndk.config.cache.saveEvents);
+      await scheduler.resync(pubkey: clientKey.publicKey);
+      await Future.delayed(const Duration(milliseconds: 500));
+
+      final jobId = await publishScheduleRequest(dvm: dvmKey, on: movedRelay);
+
+      await waitForJob(jobId);
+    });
+
+    test('include the manifests of private relays found since', () async {
+      await publishUncached(
+        10013,
+        content: await encryptToSelf(
+          jsonEncode([
+            ['relay', ownRelay.url],
+          ]),
+        ),
+      );
+      await scheduler.startListening(pubkey: clientKey.publicKey);
+      await Future.delayed(const Duration(milliseconds: 500));
+
+      await publishUncached(
+        31234,
+        tags: [
+          ['d', 'from another device'],
+          ['k', '5905'],
+          ['e', '0' * 64],
+        ],
+        content: await encryptToSelf('private package'),
+        on: ownRelay,
+      );
+
+      await _waitFor(
+        () async => (await scheduler.listPackages(
+          pubkey: clientKey.publicKey,
+        )).any((package) => package.packageId == 'from another device'),
+      );
+    });
   });
 
   group('live feedback of a DVM writing off the bootstrap relays', () {

@@ -1,6 +1,7 @@
 ## 0.8.2
 
 - Fix the live feedbacks being read on the bootstrap relays only, so the status of a DVM writing elsewhere waited for the next pass of the sync engine, up to 5 minutes by default. The live subscription now opens on the relays the sync requests read: the NIP-65 write relays of each DVM, or its `dvmReadRelays` and the bootstrap relays when it has none. It is reopened when a DVM's relay list is found or changes.
+- Fix the same for what the account's other devices publish: a job scheduled, cancelled or packaged elsewhere is received live on the account's NIP-65 write relays, and no longer on the bootstrap relays only. A list that changes is followed, as are the NIP-37 private relays, which were only listened on when their list was already in the NDK cache at `startListening`.
 
 ## 0.8.1
 

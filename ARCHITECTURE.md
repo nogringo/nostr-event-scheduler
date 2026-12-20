@@ -195,7 +195,6 @@ The caller is responsible for:
 - Providing a started `OfflineBroadcast` instance (the shim handles its own persistence and retry logic).
 - Providing a started `SyncEngine`, which stays caller-owned and may be shared with the rest of the app.
 - Providing an open Sembast `Database`.
-- Keeping the account's `kind:10013` in the NDK cache if it has one, since that is the only place the scheduler looks for it.
 
 Every method takes an explicit account `pubkey`. The signer is resolved with `ndk.accounts.accounts[pubkey]`, so no account switching is ever needed and the logged account is irrelevant.
 
@@ -207,7 +206,7 @@ Future<void> stopListening({String? pubkey});
 Future<void> resync({required String pubkey});
 ```
 
-- `startListening()`: Starts real-time NDK subscriptions for one account: multi-device sync (`kind:5905`, `kind:31234`, `kind:5`), the same manifests on the account's private relays, and DVM feedbacks (`kind:7000`). Triggers an initial `resync()`. Each listened account costs its own subscriptions, so only start the ones actually in use.
+- `startListening()`: Starts real-time NDK subscriptions for one account: multi-device sync (`kind:5905`, `kind:31234`, `kind:5`), the same manifests on the account's private relays, and DVM feedbacks (`kind:7000`). Each follows the relay lists as the sync engine resolves them. Triggers an initial `resync()`. Each listened account costs its own subscriptions, so only start the ones actually in use.
 - `stopListening()`: Closes the subscriptions of one account, or of every account when `pubkey` is omitted. The scheduler remains fully usable offline.
 - `resync()`: Pull to refresh for one account. The sync engine goes to the relays however fresh its coverage is, then the cache is replayed into the projections.
 
@@ -319,13 +318,11 @@ The declared requests are:
 2. `{authors: [pubkey], kinds: [31234, 5]}`, on the account's NIP-37 private relays (`kind:10013`), declared only when it publishes some. Manifests are written there and nowhere else, so this is the only branch that finds them; request 1 still reads `kind:31234` on the NIP-65 relays, for the manifests written before the account had a `kind:10013`, or by a client without NIP-37.
 3. `{kinds: [7000], #r: [job ids]}`, on the NIP-65 write relays of the DVMs of the account's jobs, a feedback carrying no `p` tag to route on. A DVM whose list resolves to none is read on its `dvmReadRelays` and on the bootstrap relays. The job ids identify the request, so a new job means releasing that handle and declaring the new one.
 
-All three name the account in `authPubkey`, so they authenticate under it (NIP-42) and their coverage is filed under it, which a private relay requires. The NDK subscriptions carry the same identity through `RelayAuth.require`, and the private relays get one of their own for `{kinds: [31234, 5]}`. Relay lists that resolve to nothing fall back to `ndk.config.bootstrapRelays`, except the private list: no `kind:10013` simply means no private branch.
+All three name the account in `authPubkey`, so they authenticate under it (NIP-42) and their coverage is filed under it, which a private relay requires. The NDK subscriptions carry the same identity through `AuthPolicy.require`. Relay lists that resolve to nothing fall back to `ndk.config.bootstrapRelays`, except the private list: no `kind:10013` simply means no private branch.
 
-The `kind:10013` is read from the **NDK cache only**, never from a relay, and re-read on every declaration. It is decrypted with the signer of the account it belongs to, through `ndk.decryptedEventPayloads`, so a given list is decrypted once and a remote signer is not asked again.
+The engine looks the relay lists up itself, `kind:10013` included, remembers when it last did, and resolves them again on every pass. A private list is decrypted with the signer of the account it belongs to, through `ndk.decryptedEventPayloads`, so a given list is decrypted once and a remote signer is not asked again.
 
-Going to the relays instead would mean a query on every declaration for the accounts that publish no `kind:10013`, since a missing event leaves nothing to cache. Reading the cache costs nothing, so a list is picked up the moment it lands there, whoever fetched it, with no invalidation to arrange.
-
-Hence the caller's part: fetch the account's `kind:10013` like its NIP-65, at login. Without it, manifests are read from the NIP-65 relays only, which stays correct but blind to another device's private manifests. The write side needs nothing, `OfflineBroadcast` resolves the list itself and its query leaves it in the NDK cache for the read side to find.
+The live subscriptions read the same relays as requests 1 to 3, always as explicit relays: NDK sends a request without any to its bootstrap relays, whatever its filter. They resolve the lists from the **NDK cache only**, where the engine leaves them, and use the bootstrap relays until a write list is there. When a pass of the engine succeeds, its subscription is compared with the cache again, and moved if the relays changed. The new subscription opens before the old one closes, and replays what the relays store, so no event falls in between.
 
 The engine returns handles and statuses, never events, so anything it lands in the cache reaches the projections only by replaying that cache: on every page that carried events, and on every `resync()`. Replaying is safe to repeat, and a feedback whose payload is already decrypted is re-applied without emitting a `StatusUpdate` a second time.
 
@@ -340,11 +337,11 @@ When a request is learned after its feedback (out-of-order sync), feedbacks alre
 
 DVM feedbacks (`kind:7000`) use a `#r` tag containing the job ID. The scheduler maintains a single active NDK subscription for `kind:7000` filtered by all currently known job IDs. Redundancy does not grow this filter: all requests of a job share one `job_id`, so one `r` value covers every DVM.
 
-It is opened with explicit relays, since a filter without an author would otherwise only reach the bootstrap relays. They are the ones request 3 above reads, for all the jobs together, resolved from the NDK cache. A DVM whose relay list is not in the cache yet is followed on its `dvmReadRelays` and on the bootstrap relays until the sync engine fetches the list.
+Its relays are the ones request 3 above reads, for all the jobs together. A DVM whose relay list is not in the cache yet is followed on its `dvmReadRelays` and on the bootstrap relays until the sync engine fetches the list.
 
 Whenever the jobs awaiting a feedback change, or the end of a sync pass reveals other relays for their DVMs:
-1. The old subscription is closed via `ndk.requests.closeSubscription(requestId)`.
-2. A new subscription is opened with the updated `#r` values and relays.
+1. A new subscription is opened with the updated `#r` values and relays.
+2. The old one is closed via `ndk.requests.closeSubscription(requestId)`.
 
 This avoids receiving and filtering every `kind:7000` on the network.
 
