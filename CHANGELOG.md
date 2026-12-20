@@ -1,3 +1,7 @@
+## 0.8.2
+
+- Fix the live feedbacks being read on the bootstrap relays only, so the status of a DVM writing elsewhere waited for the next pass of the sync engine, up to 5 minutes by default. The live subscription now opens on the relays the sync requests read: the NIP-65 write relays of each DVM, or its `dvmReadRelays` and the bootstrap relays when it has none. It is reopened when a DVM's relay list is found or changes.
+
 ## 0.8.1
 
 - Fix a DVM reached only through `dvmReadRelays` getting the request but never its cancellation, so the cancelled event was still published. The relays are now remembered per request, and the `kind:5` of `cancel`, `cancelPackage`, `deleteJobs` and `deletePackages` falls back to them as the request does. Jobs scheduled before this version have no relays to remember.

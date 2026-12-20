@@ -119,7 +119,7 @@ class EventScheduler {
         state.subscriptions.add(response.stream.listen(_onRawEvent));
       }
 
-      final privateRelays = await _cachedPrivateRelays(pubkey);
+      final privateRelays = await _cachedUrls(UrlSet.private(pubkey));
       if (privateRelays.isNotEmpty) {
         final response = _ndk.requests.subscription(
           filter: _manifestFilter(pubkey),
@@ -964,6 +964,7 @@ class EventScheduler {
           relays: _feedbackRelaySet(job, dvmReadRelays),
           authPubkey: pubkey,
         ),
+        onPassDone: () => _followResolvedRelays(pubkey),
       );
     }
   }
@@ -982,7 +983,11 @@ class EventScheduler {
     return jobs..sort((a, b) => a.jobId.compareTo(b.jobId));
   }
 
-  _DeclaredRequest _register(String pubkey, SyncRequest request) {
+  _DeclaredRequest _register(
+    String pubkey,
+    SyncRequest request, {
+    void Function()? onPassDone,
+  }) {
     final handle = _syncEngine.ensure(request);
     late final _DeclaredRequest declared;
     declared = _DeclaredRequest(
@@ -990,6 +995,11 @@ class EventScheduler {
       request: request,
       subscription: _syncEngine.watchStatus(handle).listen((status) {
         _emitSyncState(pubkey);
+
+        if (status.phase
+            case SyncRequestPhase.synced || SyncRequestPhase.failed) {
+          onPassDone?.call();
+        }
 
         final progress = status.progress;
         if (progress == null || progress.eventCount == 0) return;
@@ -1012,13 +1022,10 @@ class EventScheduler {
     }
   }
 
-  /// [pubkey]'s NIP-37 private relays as far as the NDK cache knows them, for
-  /// the live subscription. The sync engine fetches the list itself.
-  Future<List<String>> _cachedPrivateRelays(String pubkey) async =>
-      switch (await resolveUrlSet(
-        UrlSet.private(pubkey),
-        ndkUrlListFn(_ndk, offline: true),
-      )) {
+  /// [set] as far as the NDK cache knows it, for the live subscriptions. The
+  /// sync engine fetches the lists itself.
+  Future<List<String>> _cachedUrls(UrlSet set) async =>
+      switch (await resolveUrlSet(set, ndkUrlListFn(_ndk, offline: true))) {
         UrlsResolved(:final urls) => urls,
         UrlsUnavailable() => const [],
       };
@@ -1034,12 +1041,37 @@ class EventScheduler {
     for (final request in job.requests)
       UrlSet.fallback([
         UrlSet.outbox(request.dvmPubkey),
-        UrlSet.explicit([
-          ...?dvmReadRelays[request.requestEventId],
-          ..._ndk.config.bootstrapRelays,
-        ]),
+        UrlSet.explicit(
+          _feedbackFallback(dvmReadRelays[request.requestEventId]),
+        ),
       ]),
   ]);
+
+  List<String> _feedbackFallback(List<String>? dvmReadRelays) => [
+    ...?dvmReadRelays,
+    ..._ndk.config.bootstrapRelays,
+  ];
+
+  /// The relays of [_feedbackRelaySet] for all [jobs], read from the NDK cache.
+  /// A DVM whose list is not there yet is followed on its fallback meanwhile.
+  Future<List<String>> _cachedFeedbackRelays(List<ScheduledJob> jobs) async {
+    final dvmReadRelays = await _store.getDvmReadRelays(
+      jobs.expand((job) => job.requestEventIds),
+    );
+    final outboxes = <String, List<String>>{};
+    final relays = <String>{};
+    for (final request in jobs.expand((job) => job.requests)) {
+      final outbox = outboxes[request.dvmPubkey] ??= await _cachedUrls(
+        UrlSet.outbox(request.dvmPubkey),
+      );
+      relays.addAll(
+        outbox.isNotEmpty
+            ? outbox
+            : _feedbackFallback(dvmReadRelays[request.requestEventId]),
+      );
+    }
+    return relays.toList()..sort();
+  }
 
   UrlSet _orBootstrap(UrlSet set) =>
       UrlSet.fallback([set, UrlSet.explicit(_ndk.config.bootstrapRelays)]);
@@ -1406,26 +1438,47 @@ class EventScheduler {
     });
   }
 
-  /// Retargets the live subscription and the sync requests following
-  /// [pubkey]'s feedbacks after the jobs awaiting one changed.
-  Future<void> _updateFeedbackTargets(String pubkey) async {
-    await _declaring(pubkey, () => _declareFeedbackNow(pubkey));
+  /// A pass of the sync engine may have fetched a DVM's relay list. Leaves a
+  /// pending update alone: passes ending in a row would keep postponing it.
+  void _followResolvedRelays(String pubkey) {
+    if (!_sync.containsKey(pubkey)) return;
+    if (_feedbackTimers.containsKey(pubkey)) return;
+    _scheduleFeedbackUpdate(pubkey);
+  }
 
-    final jobIds = [
-      for (final job in await _jobsAwaitingFeedback(pubkey)) job.jobId,
-    ];
+  /// Retargets the live subscription and the sync requests following
+  /// [pubkey]'s feedbacks after the jobs awaiting one, or the relays of their
+  /// DVMs, changed.
+  Future<void> _updateFeedbackTargets(String pubkey) =>
+      _declaring(pubkey, () async {
+        await _declareFeedbackNow(pubkey);
+        await _subscribeFeedbackNow(pubkey);
+      });
+
+  Future<void> _subscribeFeedbackNow(String pubkey) async {
     final state = _sync[pubkey];
-    if (state == null || _sameStrings(jobIds, state.feedbackJobIds)) return;
+    if (state == null) return;
+
+    final jobs = await _jobsAwaitingFeedback(pubkey);
+    final jobIds = [for (final job in jobs) job.jobId];
+    final relays = await _cachedFeedbackRelays(jobs);
+    if (_sameStrings(jobIds, state.feedbackJobIds) &&
+        _sameStrings(relays, state.feedbackRelays)) {
+      return;
+    }
 
     await state.closeFeedback(_ndk);
-    if (jobIds.isEmpty) return;
+    // Listening may have stopped meanwhile, and nothing would close this one.
+    if (jobIds.isEmpty || !identical(_sync[pubkey], state)) return;
 
     final response = _ndk.requests.subscription(
       filter: _feedbackFilter(jobIds),
+      explicitRelays: relays,
       cacheWrite: true,
       auth: _authOf(pubkey),
     );
     state.feedbackJobIds = jobIds;
+    state.feedbackRelays = relays;
     state.feedbackRequestId = response.requestId;
     state.feedbackSubscription = response.stream.listen(_onRawEvent);
   }
@@ -1712,6 +1765,7 @@ class _AccountSync {
   String? feedbackRequestId;
   StreamSubscription<Nip01Event>? feedbackSubscription;
   List<String> feedbackJobIds = const [];
+  List<String> feedbackRelays = const [];
 
   /// Whether listening took a hold on the account's sync requests.
   bool syncHeld = false;
@@ -1738,6 +1792,7 @@ class _AccountSync {
     await feedbackSubscription?.cancel();
     feedbackSubscription = null;
     feedbackJobIds = const [];
+    feedbackRelays = const [];
   }
 }
 

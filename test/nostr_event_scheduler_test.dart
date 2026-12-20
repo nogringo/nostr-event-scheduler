@@ -1903,6 +1903,152 @@ void main() {
     );
   });
 
+  group('live feedback of a DVM writing off the bootstrap relays', () {
+    late MockRelay dvmRelay;
+    late MockRelay movedRelay;
+    late KeyPair remoteDvm;
+
+    Future<void> publishWriteRelay(MockRelay target, {int age = 0}) async {
+      final list = Nip01Utils.signWithPrivateKey(
+        event: Nip65(
+          pubKey: remoteDvm.publicKey,
+          relays: {target.url: ReadWriteMarker.writeOnly},
+          createdAt: DateTime.now().millisecondsSinceEpoch ~/ 1000 - age,
+        ).toEvent(),
+        privateKey: remoteDvm.privateKey!,
+      );
+      await ndk.broadcast
+          .broadcast(nostrEvent: list, specificRelays: [relay.url])
+          .broadcastDoneFuture;
+    }
+
+    Future<ScheduledJob> scheduleOn(List<String> dvmPubkeys) async {
+      final signed = await ndk.accounts.getLoggedAccount()!.signer.sign(
+        Nip01Event(
+          pubKey: clientKey.publicKey,
+          kind: 1,
+          tags: [],
+          content: 'live feedback',
+          createdAt: DateTime.now().millisecondsSinceEpoch ~/ 1000,
+        ),
+      );
+      return scheduler.schedule(
+        signed,
+        dvmPubkeys,
+        relays: [relay.url],
+        dvmReadRelays: [relay.url],
+        pubkey: clientKey.publicKey,
+      );
+    }
+
+    // Past the debounce twice: once for the jobs, once for the relays the
+    // sync engine resolved since.
+    Future<void> settleSubscription() =>
+        Future<void>.delayed(const Duration(milliseconds: 1500));
+
+    Future<void> waitForStatus(KeyPair dvm, JobStatus status) =>
+        _waitFor(() async {
+          final job = (await scheduler.listJobs(
+            pubkey: clientKey.publicKey,
+          )).single;
+          return job.requestForDvm(dvm.publicKey)!.status == status;
+        });
+
+    setUp(() async {
+      remoteDvm = Bip340.generatePrivateKey();
+      dvmRelay = MockRelay(name: 'dvm relay', explicitPort: 9092);
+      movedRelay = MockRelay(name: 'moved relay', explicitPort: 9093);
+      await dvmRelay.startServer();
+      await movedRelay.startServer();
+    });
+
+    tearDown(() async {
+      await dvmRelay.stopServer();
+      await movedRelay.stopServer();
+    });
+
+    test('is received without a resync', () async {
+      await publishWriteRelay(dvmRelay);
+      final job = await scheduleOn([remoteDvm.publicKey]);
+      await scheduler.startListening(pubkey: clientKey.publicKey);
+      await settleSubscription();
+
+      await publishFeedback(
+        dvm: remoteDvm,
+        jobId: job.jobId,
+        status: 'scheduled',
+        on: dvmRelay,
+      );
+
+      await waitForStatus(remoteDvm, JobStatus.scheduled);
+    });
+
+    test('is received next to a DVM publishing no NIP-65', () async {
+      await publishWriteRelay(dvmRelay);
+      final unlistedDvm = Bip340.generatePrivateKey();
+      final job = await scheduleOn([
+        remoteDvm.publicKey,
+        unlistedDvm.publicKey,
+      ]);
+      await scheduler.startListening(pubkey: clientKey.publicKey);
+      await settleSubscription();
+
+      await publishFeedback(
+        dvm: remoteDvm,
+        jobId: job.jobId,
+        status: 'scheduled',
+        on: dvmRelay,
+      );
+      await publishFeedback(
+        dvm: unlistedDvm,
+        jobId: job.jobId,
+        status: 'scheduled',
+        on: relay,
+      );
+
+      await waitForStatus(remoteDvm, JobStatus.scheduled);
+      await waitForStatus(unlistedDvm, JobStatus.scheduled);
+    });
+
+    test('is received for a job scheduled while listening', () async {
+      await publishWriteRelay(dvmRelay);
+      await ndk.config.cache.removeEvents(kinds: [Nip65.kKind]);
+      await scheduler.startListening(pubkey: clientKey.publicKey);
+      await settleSubscription();
+      final job = await scheduleOn([remoteDvm.publicKey]);
+      await settleSubscription();
+
+      await publishFeedback(
+        dvm: remoteDvm,
+        jobId: job.jobId,
+        status: 'scheduled',
+        on: dvmRelay,
+      );
+
+      await waitForStatus(remoteDvm, JobStatus.scheduled);
+    });
+
+    test('follows the DVM to its new write relay', () async {
+      await publishWriteRelay(dvmRelay, age: 60);
+      final job = await scheduleOn([remoteDvm.publicKey]);
+      await scheduler.startListening(pubkey: clientKey.publicKey);
+      await settleSubscription();
+
+      await publishWriteRelay(movedRelay);
+      await scheduler.resync(pubkey: clientKey.publicKey);
+      await settleSubscription();
+
+      await publishFeedback(
+        dvm: remoteDvm,
+        jobId: job.jobId,
+        status: 'scheduled',
+        on: movedRelay,
+      );
+
+      await waitForStatus(remoteDvm, JobStatus.scheduled);
+    });
+  });
+
   group('DVM known only by its dvmReadRelays', () {
     late MockRelay dvmRelay;
     late KeyPair unlistedDvm;
@@ -2028,6 +2174,27 @@ void main() {
       final deletion = await waitForDeletionOfRequests();
       expect(deletion.getTags('e'), job.requestEventIds);
       expect(deletion.getTags('p'), isEmpty);
+    });
+
+    test('has its feedback received live', () async {
+      final job = await scheduleNote('live');
+      await scheduler.startListening(pubkey: clientKey.publicKey);
+      await Future.delayed(const Duration(milliseconds: 1500));
+
+      await publishFeedback(
+        dvm: unlistedDvm,
+        jobId: job.jobId,
+        status: 'scheduled',
+        on: dvmRelay,
+      );
+
+      await _waitFor(
+        () async =>
+            (await scheduler.listJobs(
+              pubkey: clientKey.publicKey,
+            )).single.status ==
+            JobStatus.scheduled,
+      );
     });
 
     test('still has its feedback read on the bootstrap relays', () async {

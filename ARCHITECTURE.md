@@ -340,9 +340,11 @@ When a request is learned after its feedback (out-of-order sync), feedbacks alre
 
 DVM feedbacks (`kind:7000`) use a `#r` tag containing the job ID. The scheduler maintains a single active NDK subscription for `kind:7000` filtered by all currently known job IDs. Redundancy does not grow this filter: all requests of a job share one `job_id`, so one `r` value covers every DVM.
 
-Whenever a new job is created:
+It is opened with explicit relays, since a filter without an author would otherwise only reach the bootstrap relays. They are the ones request 3 above reads, for all the jobs together, resolved from the NDK cache. A DVM whose relay list is not in the cache yet is followed on its `dvmReadRelays` and on the bootstrap relays until the sync engine fetches the list.
+
+Whenever the jobs awaiting a feedback change, or the end of a sync pass reveals other relays for their DVMs:
 1. The old subscription is closed via `ndk.requests.closeSubscription(requestId)`.
-2. A new subscription is opened with the updated list of `#r` values.
+2. A new subscription is opened with the updated `#r` values and relays.
 
 This avoids receiving and filtering every `kind:7000` on the network.
 
