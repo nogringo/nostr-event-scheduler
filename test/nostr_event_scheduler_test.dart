@@ -17,7 +17,7 @@ import 'package:sembast/sembast_memory.dart' hide Filter;
 import 'package:sync_engine_shim_for_ndk/sync_engine_shim_for_ndk.dart';
 import 'package:test/test.dart';
 
-Future<(EventScheduler, SyncEngine)> createScheduler({
+Future<(EventScheduler, SyncEngine, OfflineBroadcast)> createScheduler({
   required Ndk ndk,
   required Database broadcastDb,
   required Database schedulerDb,
@@ -44,7 +44,7 @@ Future<(EventScheduler, SyncEngine)> createScheduler({
     db: schedulerDb,
   );
 
-  return (scheduler, syncEngine);
+  return (scheduler, syncEngine, broadcast);
 }
 
 Future<void> _waitFor(
@@ -70,6 +70,7 @@ void main() {
   late Database schedulerDb;
   late EventScheduler scheduler;
   late SyncEngine syncEngine;
+  late OfflineBroadcast broadcast;
 
   Future<List<Nip01Event>> relayQueryOn(MockRelay target, Filter filter) {
     return ndk.requests
@@ -248,7 +249,7 @@ void main() {
     schedulerDb = await databaseFactoryMemory.openDatabase(
       'scheduler_test_$dbSuffix.db',
     );
-    (scheduler, syncEngine) = await createScheduler(
+    (scheduler, syncEngine, broadcast) = await createScheduler(
       ndk: ndk,
       broadcastDb: broadcastDb,
       schedulerDb: schedulerDb,
@@ -259,6 +260,7 @@ void main() {
   tearDown(() async {
     await scheduler.dispose();
     await syncEngine.dispose();
+    await broadcast.dispose();
     await ndk.destroy();
     await relay.stopServer();
     await broadcastDb.close();
