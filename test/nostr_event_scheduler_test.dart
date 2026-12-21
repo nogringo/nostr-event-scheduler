@@ -1789,6 +1789,90 @@ void main() {
       );
     });
 
+    group('of a job whose second DVM stays silent', () {
+      late ScheduledJob job;
+      late int following;
+
+      Future<void> listenToJobScheduledAt(DateTime at) async {
+        final signedEvent = await ndk.accounts.getLoggedAccount()!.signer.sign(
+          Nip01Event(
+            pubKey: clientKey.publicKey,
+            kind: 1,
+            tags: [],
+            content: 'half reported job',
+            createdAt: at.millisecondsSinceEpoch ~/ 1000,
+          ),
+        );
+        job = await scheduler.schedule(
+          signedEvent,
+          [dvmKey.publicKey, dvm2Key.publicKey],
+          at: at,
+          relays: [relay.url],
+          pubkey: clientKey.publicKey,
+        );
+        await scheduler.startListening(pubkey: clientKey.publicKey);
+        following = syncEngine.engineStatus.activeRequests;
+      }
+
+      Future<void> firstDvmReports(JobStatus status) async {
+        await publishFeedback(
+          dvm: dvmKey,
+          jobId: job.jobId,
+          status: status.name,
+        );
+        await _waitFor(
+          () async =>
+              (await scheduler.listJobs(
+                pubkey: clientKey.publicKey,
+              )).single.status ==
+              status,
+        );
+        // Past the debounce, so the requests match the jobs again.
+        await Future.delayed(const Duration(milliseconds: 800));
+      }
+
+      test('ends a day after the schedule once published', () async {
+        await listenToJobScheduledAt(
+          DateTime.now().subtract(const Duration(hours: 25)),
+        );
+        await firstDvmReports(JobStatus.published);
+
+        expect(syncEngine.engineStatus.activeRequests, following - 1);
+
+        await scheduler.stopListening(pubkey: clientKey.publicKey);
+        await scheduler.startListening(pubkey: clientKey.publicKey);
+
+        expect(syncEngine.engineStatus.activeRequests, following - 1);
+      });
+
+      test('still reaches a DVM reporting within the day', () async {
+        await listenToJobScheduledAt(
+          DateTime.now().subtract(const Duration(hours: 23)),
+        );
+        await firstDvmReports(JobStatus.published);
+
+        expect(syncEngine.engineStatus.activeRequests, following);
+
+        await publishFeedback(
+          dvm: dvm2Key,
+          jobId: job.jobId,
+          status: 'published',
+        );
+        await _waitFor(
+          () => syncEngine.engineStatus.activeRequests == following - 1,
+        );
+      });
+
+      test('goes on past the day while nothing is published', () async {
+        await listenToJobScheduledAt(
+          DateTime.now().subtract(const Duration(hours: 25)),
+        );
+        await firstDvmReports(JobStatus.scheduled);
+
+        expect(syncEngine.engineStatus.activeRequests, following);
+      });
+    });
+
     test('follows a job another device schedules while listening', () async {
       await scheduler.startListening(pubkey: clientKey.publicKey);
       // Past the debounce of startListening, which would cover it otherwise.

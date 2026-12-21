@@ -31,6 +31,10 @@ import 'scheduler_store.dart';
 /// therefore reads the NDK cache, and the host must give [Ndk] a persistent
 /// [CacheManager] for the scheduler to survive a restart.
 class EventScheduler {
+  /// How long after its schedule a published job still waits for the DVMs that
+  /// have not reported: long enough for one that was offline.
+  static const _lateFeedbackWindow = Duration(days: 1);
+
   final Ndk _ndk;
   final OfflineBroadcast _broadcast;
   final SyncEngine _syncEngine;
@@ -917,8 +921,8 @@ class EventScheduler {
     await declaration.dispose(_syncEngine);
   }
 
-  /// Declares one feedback request per job of [pubkey] still awaiting a final
-  /// status, and releases the others. The job ids are part of what identifies
+  /// Declares one feedback request per job of [pubkey] still awaiting a
+  /// feedback, and releases the others. The job ids are part of what identifies
   /// a request, so one request per job keeps each coverage as jobs come and go.
   Future<void> _declareFeedbackNow(String pubkey) async {
     final jobs = await _jobsAwaitingFeedback(pubkey);
@@ -955,11 +959,19 @@ class EventScheduler {
       '${job.jobId}|${(job.dvmPubkeys..sort()).join(',')}';
 
   /// [pubkey]'s jobs a DVM may still report on. A final status is the last
-  /// feedback a DVM sends, so a job settled on every DVM is not followed.
+  /// feedback a DVM sends, so a job settled on every DVM is not followed. Nor
+  /// is a published one past [_lateFeedbackWindow]: a DVM gone for good never
+  /// sends its own.
   Future<List<ScheduledJob>> _jobsAwaitingFeedback(String pubkey) async {
+    final lateFeedbackLimit =
+        DateTime.now().subtract(_lateFeedbackWindow).millisecondsSinceEpoch ~/
+        1000;
     final jobs = [
       for (final job in await _store.listJobs(pubkey))
-        if (job.requests.any((r) => !r.status.isFinal)) job,
+        if (job.requests.any((r) => !r.status.isFinal) &&
+            (job.status != JobStatus.published ||
+                job.scheduleAt > lateFeedbackLimit))
+          job,
     ];
     return jobs..sort((a, b) => a.jobId.compareTo(b.jobId));
   }

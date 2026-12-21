@@ -1,3 +1,7 @@
+## 0.8.3
+
+- Fix a published job being followed forever when one of its DVMs never sends a final status, which cost one sync request per such job on every `startListening`. It is now followed until one day after its schedule. A job that no DVM has published is still followed without limit.
+
 ## 0.8.2
 
 - Fix the live feedbacks being read on the bootstrap relays only, so the status of a DVM writing elsewhere waited for the next pass of the sync engine, up to 5 minutes by default. The live subscription now opens on the relays the sync requests read: the NIP-65 write relays of each DVM, or its `dvmReadRelays` and the bootstrap relays when it has none. It is reopened when a DVM's relay list is found or changes.
