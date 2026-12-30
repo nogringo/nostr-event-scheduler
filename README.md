@@ -146,7 +146,7 @@ Future<void> main() async {
         event: signedEventC,
         dvmPubkeys: [anotherDvmPubkey],
         at: scheduleAt.add(const Duration(minutes: 5)),
-        relays: ['wss://nos.lol'],
+        relays: ['wss://relay.primal.net'],
         dvmReadRelays: ['wss://dvm-inbox.example'],
       ),
     ],
